@@ -37,11 +37,14 @@ CRF = 23  # 17 is lossless, every +6 halves the mp4 size
 
 
 def parse_args_to_cfg():
-    # Put all args to cfg
     parser = argparse.ArgumentParser()
     parser.add_argument("--video", type=str, default="inputs/demo/dance_3.mp4")
     parser.add_argument("--output_root", type=str, default=None, help="by default to outputs/demo")
-    parser.add_argument("-s", "--static_cam", action="store_true", help="If true, skip DPVO")
+    # Static-cam is the cricket-nets default. Pass --moving-cam to opt out (runs SimpleVO/DPVO).
+    parser.add_argument("--moving-cam", dest="moving_cam", action="store_true",
+                        help="Opt-in: run visual odometry. Default assumes static camera.")
+    parser.add_argument("-s", "--static_cam", action="store_true",
+                        help="No-op alias kept for back-compat; static-cam is now the default.")
     parser.add_argument("--use_dpvo", action="store_true", help="If true, use DPVO. By default not using DPVO.")
     parser.add_argument(
         "--f_mm",
@@ -52,10 +55,33 @@ def parse_args_to_cfg():
         "If the camera zoom in a lot, you can try 135, 200 or even larger values.",
     )
     parser.add_argument("--verbose", action="store_true", help="If true, draw intermediate results")
+    parser.add_argument("--render", action="store_true",
+                        help="Opt-in: render incam + global videos and merge. Off by default.")
+    parser.add_argument("--force-preprocess", dest="force_preprocess", action="store_true",
+                        help="Wipe cached preprocess artifacts (bbx/vitpose/vit_features/slam) before running.")
+    parser.add_argument("--vitpose-bs", dest="vitpose_bs", type=int, default=64,
+                        help="ViTPose batch size. Real GPU batch is 2x with flip_test.")
+    parser.add_argument("--hmr2-bs", dest="hmr2_bs", type=int, default=64,
+                        help="HMR2 feature-extractor batch size.")
+    parser.add_argument("--person-bbox", dest="person_bbox", type=str, default=None,
+                        help='"cx,cy" in image-pixel coords; selects the track closest to that point.')
+    parser.add_argument("--validate-fp16", dest="validate_fp16", action="store_true",
+                        help="Run preprocess in fp16 AND fp32, report max-abs diffs, then exit.")
     args = parser.parse_args()
 
+    static_cam = not args.moving_cam
+
+    # Parse --person-bbox "cx,cy"
+    person_bbox = None
+    if args.person_bbox is not None:
+        try:
+            cx, cy = (float(v) for v in args.person_bbox.split(","))
+            person_bbox = (cx, cy)
+        except Exception as e:
+            raise ValueError(f"--person-bbox must be 'cx,cy', got {args.person_bbox!r}") from e
+
     # Input
-    video_path = Path(args.video)
+    video_path = Path(args.video).resolve()
     assert video_path.exists(), f"Video not found at {video_path}"
     length, width, height = get_video_lwh(video_path)
     Log.info(f"[Input]: {video_path}")
@@ -64,56 +90,53 @@ def parse_args_to_cfg():
     with initialize_config_module(version_base="1.3", config_module=f"hmr4d.configs"):
         overrides = [
             f"video_name={video_path.stem}",
-            f"static_cam={args.static_cam}",
+            f"static_cam={static_cam}",
             f"verbose={args.verbose}",
             f"use_dpvo={args.use_dpvo}",
+            f"video_path={video_path}",
         ]
         if args.f_mm is not None:
             overrides.append(f"f_mm={args.f_mm}")
-
-        # Allow to change output root
         if args.output_root is not None:
             overrides.append(f"output_root={args.output_root}")
         register_store_gvhmr()
         cfg = compose(config_name="demo", overrides=overrides)
 
-    # Output
     Log.info(f"[Output Dir]: {cfg.output_dir}")
     Path(cfg.output_dir).mkdir(parents=True, exist_ok=True)
     Path(cfg.preprocess_dir).mkdir(parents=True, exist_ok=True)
 
-    # Copy raw-input-video to video_path
-    Log.info(f"[Copy Video] {video_path} -> {cfg.video_path}")
-    if not Path(cfg.video_path).exists() or get_video_lwh(video_path)[0] != get_video_lwh(cfg.video_path)[0]:
-        reader = get_video_reader(video_path)
-        writer = get_writer(cfg.video_path, fps=30, crf=CRF)
-        for img in tqdm(reader, total=get_video_lwh(video_path)[0], desc=f"Copy"):
-            writer.write_frame(img)
-        writer.close()
-        reader.close()
-
-    return cfg
+    return cfg, args, person_bbox
 
 
 @torch.no_grad()
-def run_preprocess(cfg):
+def run_preprocess(cfg, vitpose_bs=64, hmr2_bs=64, person_bbox=None, force_preprocess=False):
     Log.info(f"[Preprocess] Start!")
     tic = Log.time()
     video_path = cfg.video_path
     paths = cfg.paths
     static_cam = cfg.static_cam
     verbose = cfg.verbose
+    timings = {}
+
+    if force_preprocess:
+        Log.info("[Preprocess] --force-preprocess: wiping cached artifacts")
+        for p in (paths.bbx, paths.vitpose, paths.vit_features, paths.slam):
+            Path(p).unlink(missing_ok=True)
 
     # Get bbx tracking result
+    stage_tic = Log.time()
     if not Path(paths.bbx).exists():
         tracker = Tracker()
-        bbx_xyxy = tracker.get_one_track(video_path).float()  # (L, 4)
+        bbx_xyxy = tracker.get_one_track(video_path, person_bbox=person_bbox).float()  # (L, 4)
         bbx_xys = get_bbx_xys_from_xyxy(bbx_xyxy, base_enlarge=1.2).float()  # (L, 3) apply aspect ratio and enlarge
         torch.save({"bbx_xyxy": bbx_xyxy, "bbx_xys": bbx_xys}, paths.bbx)
         del tracker
+        timings["yolo"] = Log.time() - stage_tic
     else:
         bbx_xys = torch.load(paths.bbx)["bbx_xys"]
         Log.info(f"[Preprocess] bbx (xyxy, xys) from {paths.bbx}")
+        timings["yolo"] = 0.0  # cached
     if verbose:
         video = read_video_np(video_path)
         bbx_xyxy = torch.load(paths.bbx)["bbx_xyxy"]
@@ -121,27 +144,33 @@ def run_preprocess(cfg):
         save_video(video_overlay, cfg.paths.bbx_xyxy_video_overlay)
 
     # Get VitPose
+    stage_tic = Log.time()
     if not Path(paths.vitpose).exists():
-        vitpose_extractor = VitPoseExtractor()
+        vitpose_extractor = VitPoseExtractor(batch_size=vitpose_bs)
         vitpose = vitpose_extractor.extract(video_path, bbx_xys)
         torch.save(vitpose, paths.vitpose)
         del vitpose_extractor
+        timings["vitpose"] = Log.sync_time() - stage_tic
     else:
         vitpose = torch.load(paths.vitpose)
         Log.info(f"[Preprocess] vitpose from {paths.vitpose}")
+        timings["vitpose"] = 0.0  # cached
     if verbose:
         video = read_video_np(video_path)
         video_overlay = draw_coco17_skeleton_batch(video, vitpose, 0.5)
         save_video(video_overlay, paths.vitpose_video_overlay)
 
     # Get vit features
+    stage_tic = Log.time()
     if not Path(paths.vit_features).exists():
-        extractor = Extractor()
+        extractor = Extractor(batch_size=hmr2_bs)
         vit_features = extractor.extract_video_features(video_path, bbx_xys)
         torch.save(vit_features, paths.vit_features)
         del extractor
+        timings["hmr2"] = Log.sync_time() - stage_tic
     else:
         Log.info(f"[Preprocess] vit_features from {paths.vit_features}")
+        timings["hmr2"] = 0.0  # cached
 
     # Get visual odometry results
     if not static_cam:  # use slam to get cam rotation
@@ -170,6 +199,7 @@ def run_preprocess(cfg):
             Log.info(f"[Preprocess] slam results from {paths.slam}")
 
     Log.info(f"[Preprocess] End. Time elapsed: {Log.time()-tic:.2f}s")
+    return timings
 
 
 def load_data_dict(cfg):
@@ -303,17 +333,78 @@ def render_global(cfg):
     writer.close()
 
 
+def compute_fk_joints(pred):
+    """Run SMPL-X forward kinematics on predicted SMPL params to get (L, 22, 3) joints.
+    Adds 'joints_incam' and 'joints_global' (cpu tensors) to pred in-place.
+    """
+    smplx_body = make_smplx("supermotion").cuda()
+    with torch.no_grad():
+        out_incam = smplx_body(**to_cuda(pred["smpl_params_incam"]))
+        out_global = smplx_body(**to_cuda(pred["smpl_params_global"]))
+    pred["joints_incam"] = out_incam.joints[:, :22].detach().cpu()
+    pred["joints_global"] = out_global.joints[:, :22].detach().cpu()
+
+
+def run_validate_fp16(cfg, args, person_bbox=None):
+    """Run ViTPose + HMR2 in fp16 AND fp32; report diffs. One-time sanity check."""
+    Log.info("[Validate-FP16] Running both fp16 and fp32 paths…")
+    video_path = cfg.video_path
+
+    # bbx (cached or compute once; doesn't depend on dtype)
+    if not Path(cfg.paths.bbx).exists():
+        tracker = Tracker()
+        bbx_xyxy = tracker.get_one_track(video_path, person_bbox=person_bbox).float()
+        bbx_xys = get_bbx_xys_from_xyxy(bbx_xyxy, base_enlarge=1.2).float()
+        torch.save({"bbx_xyxy": bbx_xyxy, "bbx_xys": bbx_xys}, cfg.paths.bbx)
+        del tracker
+    bbx_xys = torch.load(cfg.paths.bbx)["bbx_xys"]
+
+    Log.info("[Validate-FP16]   ViTPose fp32…")
+    vp32 = VitPoseExtractor(batch_size=args.vitpose_bs, fp16=False).extract(video_path, bbx_xys).float()
+    torch.cuda.empty_cache()
+    Log.info("[Validate-FP16]   ViTPose fp16…")
+    vp16 = VitPoseExtractor(batch_size=args.vitpose_bs, fp16=True).extract(video_path, bbx_xys).float()
+    torch.cuda.empty_cache()
+
+    Log.info("[Validate-FP16]   HMR2 fp32…")
+    f32 = Extractor(batch_size=args.hmr2_bs, fp16=False).extract_video_features(video_path, bbx_xys).float()
+    torch.cuda.empty_cache()
+    Log.info("[Validate-FP16]   HMR2 fp16…")
+    f16 = Extractor(batch_size=args.hmr2_bs, fp16=True).extract_video_features(video_path, bbx_xys).float()
+    torch.cuda.empty_cache()
+
+    kp_diff = (vp16[..., :2] - vp32[..., :2]).abs().max().item()
+    feat_cos = torch.nn.functional.cosine_similarity(f16, f32, dim=-1).min().item()
+    nans = bool(torch.isnan(vp16).any() or torch.isnan(f16).any() or torch.isinf(vp16).any() or torch.isinf(f16).any())
+
+    kp_ok = kp_diff < 1.0
+    cos_ok = feat_cos > 0.999
+    status = "PASS" if (kp_ok and cos_ok and not nans) else "FAIL"
+    Log.info(f"[Validate-FP16] {status}  kp_max_abs_diff={kp_diff:.3f}px  feat_cos_min={feat_cos:.5f}  nan_or_inf={nans}")
+
+
 if __name__ == "__main__":
-    cfg = parse_args_to_cfg()
+    cfg, args, person_bbox = parse_args_to_cfg()
     paths = cfg.paths
     Log.info(f"[GPU]: {torch.cuda.get_device_name()}")
     Log.info(f'[GPU]: {torch.cuda.get_device_properties("cuda")}')
 
+    if args.validate_fp16:
+        run_validate_fp16(cfg, args, person_bbox=person_bbox)
+        raise SystemExit(0)
+
     # ===== Preprocess and save to disk ===== #
-    run_preprocess(cfg)
+    pp_timings = run_preprocess(
+        cfg,
+        vitpose_bs=args.vitpose_bs,
+        hmr2_bs=args.hmr2_bs,
+        person_bbox=person_bbox,
+        force_preprocess=args.force_preprocess,
+    )
     data = load_data_dict(cfg)
 
     # ===== HMR4D ===== #
+    hmr4d_elapsed = 0.0
     if not Path(paths.hmr4d_results).exists():
         Log.info("[HMR4D] Predicting")
         model: DemoPL = hydra.utils.instantiate(cfg.model, _recursive_=False)
@@ -323,12 +414,41 @@ if __name__ == "__main__":
         pred = model.predict(data, static_cam=cfg.static_cam)
         pred = detach_to_cpu(pred)
         data_time = data["length"] / 30
-        Log.info(f"[HMR4D] Elapsed: {Log.sync_time() - tic:.2f}s for data-length={data_time:.1f}s")
-        torch.save(pred, paths.hmr4d_results)
+        hmr4d_elapsed = Log.sync_time() - tic
+        Log.info(f"[HMR4D] Elapsed: {hmr4d_elapsed:.2f}s for data-length={data_time:.1f}s")
 
-    # ===== Render ===== #
-    render_incam(cfg)
-    render_global(cfg)
-    if not Path(paths.incam_global_horiz_video).exists():
-        Log.info("[Merge Videos]")
-        merge_videos_horizontal([paths.incam_video, paths.global_video], paths.incam_global_horiz_video)
+        # Forward kinematics → 3D joints in cam + global frames
+        fk_tic = Log.time()
+        compute_fk_joints(pred)
+        fk_elapsed = Log.time() - fk_tic
+        Log.info(f"[FK] joints_incam{tuple(pred['joints_incam'].shape)} "
+                 f"joints_global{tuple(pred['joints_global'].shape)} ({fk_elapsed:.2f}s)")
+
+        torch.save(pred, paths.hmr4d_results)
+    else:
+        # Cached results — backfill FK joints if missing (older runs).
+        cached = torch.load(paths.hmr4d_results)
+        if "joints_incam" not in cached or "joints_global" not in cached:
+            Log.info("[FK] Backfilling joints into cached hmr4d_results.pt")
+            fk_tic = Log.time()
+            compute_fk_joints(cached)
+            fk_elapsed = Log.time() - fk_tic
+            torch.save(cached, paths.hmr4d_results)
+        else:
+            fk_elapsed = 0.0
+
+    # Per-stage timing summary
+    Log.info(
+        f"[Timing] yolo={pp_timings.get('yolo', 0):.2f}s  "
+        f"vitpose={pp_timings.get('vitpose', 0):.2f}s  "
+        f"hmr2={pp_timings.get('hmr2', 0):.2f}s  "
+        f"hmr4d={hmr4d_elapsed:.2f}s  fk={fk_elapsed:.2f}s"
+    )
+
+    # ===== Render (opt-in) ===== #
+    if args.render:
+        render_incam(cfg)
+        render_global(cfg)
+        if not Path(paths.incam_global_horiz_video).exists():
+            Log.info("[Merge Videos]")
+            merge_videos_horizontal([paths.incam_video, paths.global_video], paths.incam_global_horiz_video)

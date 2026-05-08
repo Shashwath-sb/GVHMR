@@ -72,13 +72,41 @@ class Tracker:
 
         return id_to_frame_ids, id_to_bbx_xyxys, id_sorted
 
-    def get_one_track(self, video_path):
+    def get_one_track(self, video_path, person_bbox=None):
+        """Pick one track from YOLO output.
+
+        person_bbox: optional (cx, cy) image-pixel hint. If given, picks the track whose
+            mean bbox-center is closest to (cx, cy). Otherwise picks closest to image center,
+            falling back to top-1-area on ties (within 5 px). This avoids silently tracking
+            a coach / bowler / net-side person instead of the batsman.
+        """
         # track
         track_history = self.track(video_path)
 
-        # parse track_history & use top1 track
         id_to_frame_ids, id_to_bbx_xyxys, id_sorted = self.sort_track_length(track_history, video_path)
-        track_id = id_sorted[0]
+
+        # Choose target point (in image-pixel coords).
+        if person_bbox is not None:
+            cx_target, cy_target = person_bbox
+        else:
+            _, w, h = get_video_lwh(video_path)
+            cx_target, cy_target = w / 2.0, h / 2.0
+
+        # Score each candidate by mean distance from track-bbox-center to target.
+        id_to_dist = {}
+        for tid, xyxys in id_to_bbx_xyxys.items():
+            cx = (xyxys[:, 0] + xyxys[:, 2]) / 2.0
+            cy = (xyxys[:, 1] + xyxys[:, 3]) / 2.0
+            id_to_dist[tid] = float(np.sqrt((cx - cx_target) ** 2 + (cy - cy_target) ** 2).mean())
+
+        # Smallest distance wins; tie-break (within 5 px) by area-sum order from id_sorted.
+        best_dist = min(id_to_dist.values())
+        candidates = [tid for tid, d in id_to_dist.items() if d <= best_dist + 5.0]
+        if len(candidates) == 1:
+            track_id = candidates[0]
+        else:
+            track_id = next(tid for tid in id_sorted if tid in candidates)
+
         frame_ids = torch.tensor(id_to_frame_ids[track_id])  # (N,)
         bbx_xyxys = torch.tensor(id_to_bbx_xyxys[track_id])  # (N, 4)
 

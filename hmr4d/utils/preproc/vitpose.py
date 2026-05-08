@@ -11,13 +11,17 @@ from hmr4d.utils.geo.flip_utils import flip_heatmap_coco17
 
 
 class VitPoseExtractor:
-    def __init__(self, tqdm_leave=True):
+    def __init__(self, tqdm_leave=True, batch_size=64, fp16=True):
         ckpt_path = "inputs/checkpoints/vitpose/vitpose-h-multi-coco.pth"
         self.pose = build_model("ViTPose_huge_coco_256x192", ckpt_path)
         self.pose.cuda().eval()
+        self.fp16 = fp16
+        if self.fp16:
+            self.pose.half()
 
         self.flip_test = True
         self.tqdm_leave = tqdm_leave
+        self.batch_size = batch_size
 
     @torch.no_grad()
     def extract(self, video_path, bbx_xys, img_ds=0.5):
@@ -30,11 +34,12 @@ class VitPoseExtractor:
 
         # Inference
         L, _, H, W = imgs.shape  # (L, 3, H, W)
-        batch_size = 16
+        batch_size = self.batch_size
+        model_dtype = torch.float16 if self.fp16 else torch.float32
         vitpose = []
         for j in tqdm(range(0, L, batch_size), desc="ViTPose", leave=self.tqdm_leave):
             # Heat map
-            imgs_batch = imgs[j : j + batch_size, :, :, 32:224].cuda()
+            imgs_batch = imgs[j : j + batch_size, :, :, 32:224].cuda().to(model_dtype)
             if self.flip_test:
                 heatmap, heatmap_flipped = self.pose(torch.cat([imgs_batch, imgs_batch.flip(3)], dim=0)).chunk(2)
                 heatmap_flipped = flip_heatmap_coco17(heatmap_flipped)
@@ -59,7 +64,8 @@ class VitPoseExtractor:
 
             else:  # postprocess from mmpose
                 bbx_xys_batch = bbx_xys[j : j + batch_size]
-                heatmap = heatmap.clone().cpu().numpy()
+                # numpy postprocess (UDP) is fp32-only — cast back from fp16 if needed.
+                heatmap = heatmap.float().cpu().numpy()
                 center = bbx_xys_batch[:, :2].numpy()
                 scale = (torch.cat((bbx_xys_batch[:, [2]] * 24 / 32, bbx_xys_batch[:, [2]]), dim=1) / 200).numpy()
                 preds, maxvals = keypoints_from_heatmaps(heatmaps=heatmap, center=center, scale=scale, use_udp=True)
