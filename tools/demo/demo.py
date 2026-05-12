@@ -67,6 +67,26 @@ def parse_args_to_cfg():
                         help='"cx,cy" in image-pixel coords; selects the track closest to that point.')
     parser.add_argument("--validate-fp16", dest="validate_fp16", action="store_true",
                         help="Run preprocess in fp16 AND fp32, report max-abs diffs, then exit.")
+    parser.add_argument("--smooth-keypoints", dest="smooth_keypoints", action="store_true",
+                        help="Apply confidence-gated interpolation + 3-frame median to ViTPose "
+                             "kp2d before feeding to GVHMR. Fixes single-frame categorical "
+                             "misdetections (e.g., occluded wrist snapping to the head).")
+    parser.add_argument("--smooth-low-conf", dest="smooth_low_conf", type=float, default=0.3,
+                        help="Pass-1 confidence threshold: frames below this get interpolated. "
+                             "Set 0 to disable Pass 1. Default 0.3.")
+    parser.add_argument("--smooth-median-window", dest="smooth_median_window", type=int, default=5,
+                        help="Pass-2 temporal median window (odd int). 1 disables Pass 2. "
+                             "Default 5 (kills up-to-2-frame outliers; zero lag on smooth motion). "
+                             "Drop to 3 for tighter motion fidelity if your spikes are always 1 frame.")
+    parser.add_argument("--no-anatomical", dest="no_anatomical", action="store_true",
+                        help="Disable Pass 0 (geometric bone-length sanity check). Pass 0 catches "
+                             "multi-frame failure modes that temporal median can't fix — like an "
+                             "occluded right elbow hallucinating onto the head for 11 frames.")
+    parser.add_argument("--anat-scale", dest="anat_scale", type=float, default=1.5,
+                        help="Pass 0 threshold: bone lengths > anat_scale × per-clip robust median "
+                             "are flagged as implausible. Default 1.5 (clean separation on the "
+                             "cricket bistability case; tighten toward 1.3 if false negatives, "
+                             "loosen toward 1.8 if genuine arm extensions are getting rejected).")
     args = parser.parse_args()
 
     static_cam = not args.moving_cam
@@ -402,6 +422,27 @@ if __name__ == "__main__":
         force_preprocess=args.force_preprocess,
     )
     data = load_data_dict(cfg)
+
+    # ===== Keypoint smoothing (opt-in) ===== #
+    if args.smooth_keypoints:
+        from hmr4d.utils.preproc.kpt_smooth import smooth_keypoints
+        data["kp2d"], stats = smooth_keypoints(
+            data["kp2d"],
+            low_conf=args.smooth_low_conf,
+            median_window=args.smooth_median_window,
+            anatomical=not args.no_anatomical,
+            anat_scale=args.anat_scale,
+        )
+        Log.info(
+            f"[Smooth-Kpts] anatomical-flagged {stats['n_anatomical']} (frame, joint), "
+            f"interpolated {stats['n_interp']} low-conf entries (<{args.smooth_low_conf}), "
+            f"then applied window-{args.smooth_median_window} median"
+        )
+        if Path(paths.hmr4d_results).exists():
+            Log.info(
+                "[Smooth-Kpts] WARNING: hmr4d_results.pt is cached — smoothing won't take "
+                "effect on this run. Delete the .pt or pass --force-preprocess to re-run inference."
+            )
 
     # ===== HMR4D ===== #
     hmr4d_elapsed = 0.0
